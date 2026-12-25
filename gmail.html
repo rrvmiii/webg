@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gmail Inbox</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:#f6f8fc;color:#1f1f1f;height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px}
+.logo{font-size:22px;font-weight:600;color:#444746}.logo b{color:#d93025}
+#search{flex:1;max-width:640px;margin:auto;border:0;background:#e9eef6;border-radius:24px;padding:12px 20px;font:inherit}
+#search:focus{background:#fff;box-shadow:0 1px 4px #0003;outline:0}
+button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
+main{flex:1;display:grid;grid-template-columns:240px 360px 1fr;gap:12px;padding:0 12px 12px;min-height:0}
+nav,#list,#reader{overflow:auto;min-height:0}
+#list,#reader{background:#fff;border-radius:16px}
+nav button{display:flex;align-items:center;gap:10px;width:100%;padding:8px 12px;border-radius:24px;text-align:start;margin-bottom:4px}
+nav button span:last-child{overflow:hidden;text-overflow:ellipsis;direction:ltr}
+nav button.on{background:#d3e3fd;font-weight:600}
+nav button:hover:not(.on){background:#e9eef6}
+.av{flex:none;width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:600}
+.row{display:flex;gap:12px;width:100%;padding:12px 14px;border-bottom:1px solid #eef1f4;text-align:start}
+.row:hover{background:#f2f6fc}.row.on{background:#c2dbff}
+.info{flex:1;min-width:0}
+.line{display:flex;justify-content:space-between;gap:8px}
+.info div>span:first-child,.sub{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.sub{color:#5f6368;font-size:14px;margin-top:2px}
+time{flex:none;font-size:12px;color:#5f6368}
+.unread{font-weight:700}.unread .sub{color:#1f1f1f}
+#reader{display:flex;flex-direction:column}
+.head{padding:20px 24px;border-bottom:1px solid #eef1f4}
+.head h2{font-weight:500;margin-bottom:12px;overflow-wrap:anywhere}
+.head small{color:#5f6368}
+iframe{flex:1;border:0;width:100%;min-height:300px}
+pre{white-space:pre-wrap;font:inherit;padding:24px;overflow-wrap:anywhere}
+.msg{margin:auto;padding:30px;color:#5f6368;text-align:center}
+#back{display:none;align-self:flex-start;padding:12px 24px;color:#0b57d0}
+@media(max-width:850px){
+  main{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+  nav{display:flex;gap:6px;overflow-x:auto}
+  nav button{width:auto;flex:none;margin:0}
+  #reader{display:none}
+  body.reading #reader{display:flex}
+  body.reading #list,body.reading nav{display:none}
+  body.reading main{grid-template-rows:1fr}
+  #back{display:block}
+  .logo span{display:none}
+}
+</style>
+<script src="https://accounts.google.com/gsi/client" async></script>
+</head>
+<body>
+<header>
+  <div class="logo"><b>M</b> <span>Gmail Inbox</span></div>
+  <input id="search" placeholder="دور في الرسايل المعروضة">
+  <button id="add">+ ربط حساب</button>
+  <button id="refresh" title="تحديث">⟳ تحديث</button>
+</header>
+<main>
+  <nav id="nav"></nav>
+  <section id="list"></section>
+  <section id="reader"><p class="msg">اختار رسالة</p></section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+// ====== حط الـ Client ID بتاعك هنا ======
+const CLIENT_ID = '624986929705-vgtb929dk1jrov40d1gheihep3g37m1t.apps.googleusercontent.com';
+// =========================================
+const tokens = {};
+let accounts = [], account = 0, messages = [], selected = null;
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+const note = (box, text) => box.replaceChildren(el('p', text, 'msg'));
+async function api(i, path) {
+  const r = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/' + path, {
+    headers: { Authorization: 'Bearer ' + tokens[accounts[i]] },
+  });
+  if (r.status === 401) throw new Error('انتهت الجلسة، دوس "ربط حساب" تاني.');
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error?.message || 'خطأ ' + r.status);
+  return data;
+}
+const header = (m, n) => m.payload.headers.find((h) => h.name.toLowerCase() === n)?.value || '';
+const decode = (d) => new TextDecoder().decode(
+  Uint8Array.from(atob(d.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+function findPart(p, mime) {
+  if (p.mimeType === mime && p.body?.data) return decode(p.body.data);
+  for (const c of p.parts || []) {
+    const f = findPart(c, mime);
+    if (f) return f;
+  }
+  return '';
+}
+async function getMessages(i) {
+  const list = await api(i, 'messages?labelIds=INBOX&maxResults=30');
+  return Promise.all((list.messages || []).map(async ({ id }) => {
+    const m = await api(i, `messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject`);
+    const from = header(m, 'from');
+    return {
+      uid: id,
+      subject: header(m, 'subject') || '(بدون عنوان)',
+      name: from.replace(/<.*>/, '').replace(/"/g, '').trim() || from.replace(/[<>]/g, ''),
+      date: Number(m.internalDate),
+      unread: m.labelIds?.includes('UNREAD'),
+    };
+  }));
+}
+async function getMessage(i, id) {
+  const m = await api(i, `messages/${id}?format=full`);
+  return {
+    subject: header(m, 'subject') || '(بدون عنوان)',
+    from: header(m, 'from'),
+    date: Number(m.internalDate),
+    html: findPart(m.payload, 'text/html'),
+    text: findPart(m.payload, 'text/plain'),
+  };
+}
+function avatar(name) {
+  const a = el('span', (name.trim()[0] || '?').toUpperCase(), 'av');
+  a.style.background = `hsl(${[...name].reduce((n, c) => n + c.charCodeAt(0), 0) % 360} 50% 45%)`;
+  return a;
+}
+function short(d) {
+  if (!d) return '';
+  const x = new Date(d);
+  return x.toDateString() === new Date().toDateString()
+    ? x.toLocaleTimeString('ar-EG', { hour: 'numeric', minute: '2-digit' })
+    : x.toLocaleDateString('ar-EG', { day: 'numeric', month: 'short' });
+}
+
+function drawNav() {
+  $('nav').replaceChildren(...accounts.map((email, i) => {
+    const b = el('button', '', i === account ? 'on' : '');
+    b.append(avatar(email), el('span', email));
+    b.onclick = () => load(i);
+    return b;
+  }));
+}
+
+function drawList() {
+  const q = $('search').value.toLowerCase();
+  const rows = messages.filter((m) => (m.name + ' ' + m.subject).toLowerCase().includes(q)).map((m) => {
+    const b = el('button', '', 'row' + (m.unread ? ' unread' : '') + (m.uid === selected ? ' on' : ''));
+    const info = el('div', '', 'info');
+    const top = el('div', '', 'line');
+    const who = el('span', m.name); who.dir = 'auto';
+    top.append(who, el('time', short(m.date)));
+    const sub = el('div', m.subject, 'sub'); sub.dir = 'auto';
+    info.append(top, sub);
+    b.append(avatar(m.name), info);
+    b.onclick = () => open_(m.uid);
+    return b;
+  });
+  if (rows.length) $('list').replaceChildren(...rows); else note($('list'), 'مفيش رسايل');
+}
+
+async function load(i) {
+  account = i; selected = null; messages = [];
+  document.body.classList.remove('reading');
+  drawNav();
+  note($('list'), 'بيحمل...');
+  note($('reader'), 'اختار رسالة');
+  try {
+    const data = await getMessages(i);
+    if (i !== account) return;
+    messages = data;
+    drawList();
+  } catch (e) { if (i === account) note($('list'), e.message); }
+}
+
+async function open_(uid) {
+  const i = account;
+  selected = uid;
+  drawList();
+  document.body.classList.add('reading');
+  note($('reader'), 'بيحمل...');
+  try {
+    const m = await getMessage(i, uid);
+    if (i !== account || uid !== selected) return;
+    const back = el('button', '→ رجوع');
+    back.id = 'back';
+    back.onclick = () => document.body.classList.remove('reading');
+    const head = el('div', '', 'head');
+    const title = el('h2', m.subject); title.dir = 'auto';
+    const info = el('small', `${m.from} — ${m.date ? new Date(m.date).toLocaleString('ar-EG') : ''}`); info.dir = 'ltr'; info.style.display = 'block';
+    head.append(title, info);
+    let body;
+    if (m.html) {
+      // Sandboxed with no scripts; remote images and trackers are blocked.
+      body = document.createElement('iframe');
+      body.sandbox = 'allow-popups allow-popups-to-escape-sandbox';
+      body.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><meta name="referrer" content="no-referrer"><base target="_blank"><body dir="auto" style="font-family:sans-serif;overflow-wrap:anywhere">${m.html}`;
+    } else {
+      body = el('pre', m.text || '(مفيش نص في الرسالة)'); body.dir = 'auto';
+    }
+    $('reader').replaceChildren(back, head, body);
+  } catch (e) { note($('reader'), e.message); }
+}
+
+$('search').oninput = drawList;
+$('refresh').onclick = () => accounts.length && load(account);
+$('add').onclick = () => {
+  if (CLIENT_ID.startsWith('PUT_')) return note($('list'), 'حط الـ Client ID في الكود الأول');
+  if (!window.google?.accounts) return note($('list'), 'مكتبة Google لسه بتحمل، جرب تاني');
+  google.accounts.oauth2.initTokenClient({
+    client_id: CLIENT_ID,
+    scope: 'https://www.googleapis.com/auth/gmail.readonly',
+    prompt: 'select_account',
+    callback: async (res) => {
+      if (res.error) return note($('list'), res.error);
+      try {
+        const r = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', { headers: { Authorization: 'Bearer ' + res.access_token } });
+        if (!r.ok) throw new Error('ما قدرتش أقرا الحساب، اتأكد إن Gmail API متفعل');
+        const { emailAddress } = await r.json();
+        tokens[emailAddress] = res.access_token;
+        if (!accounts.includes(emailAddress)) accounts.push(emailAddress);
+        load(accounts.indexOf(emailAddress));
+      } catch (e) { note($('list'), e.message); }
+    },
+  }).requestAccessToken();
+};
+note($('list'), 'دوس "ربط حساب" عشان تبدأ');
+</script>
+</body>
+</html>
