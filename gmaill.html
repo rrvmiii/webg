@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gmail Inbox</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',system-ui,sans-serif;background:#f6f8fc;color:#1f1f1f;height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px}
+.logo{font-size:22px;font-weight:600;color:#444746}.logo b{color:#d93025}
+#search{flex:1;max-width:640px;margin:auto;border:0;background:#e9eef6;border-radius:24px;padding:12px 20px;font:inherit}
+#search:focus{background:#fff;box-shadow:0 1px 4px #0003;outline:0}
+button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
+main{flex:1;display:grid;grid-template-columns:240px 360px 1fr;gap:12px;padding:0 12px 12px;min-height:0}
+nav,#list,#reader{overflow:auto;min-height:0}
+#list,#reader{background:#fff;border-radius:16px}
+nav button{display:flex;align-items:center;gap:10px;width:100%;padding:8px 12px;border-radius:24px;text-align:start;margin-bottom:4px}
+nav button span:last-child{overflow:hidden;text-overflow:ellipsis;direction:ltr}
+nav button.on{background:#d3e3fd;font-weight:600}
+nav button:hover:not(.on){background:#e9eef6}
+.av{flex:none;width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:#fff;font-weight:600}
+.row{display:flex;gap:12px;width:100%;padding:12px 14px;border-bottom:1px solid #eef1f4;text-align:start}
+.row:hover{background:#f2f6fc}.row.on{background:#c2dbff}
+.info{flex:1;min-width:0}
+.line{display:flex;justify-content:space-between;gap:8px}
+.info div>span:first-child,.sub{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.sub{color:#5f6368;font-size:14px;margin-top:2px}
+time{flex:none;font-size:12px;color:#5f6368}
+.unread{font-weight:700}.unread .sub{color:#1f1f1f}
+#reader{display:flex;flex-direction:column}
+.head{padding:20px 24px;border-bottom:1px solid #eef1f4}
+.head h2{font-weight:500;margin-bottom:12px;overflow-wrap:anywhere}
+.head small{color:#5f6368}
+iframe{flex:1;border:0;width:100%;min-height:300px}
+pre{white-space:pre-wrap;font:inherit;padding:24px;overflow-wrap:anywhere}
+.msg{margin:auto;padding:30px;color:#5f6368;text-align:center}
+#back{display:none;align-self:flex-start;padding:12px 24px;color:#0b57d0}
+@media(max-width:850px){
+ main{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+ nav{display:flex;gap:6px;overflow-x:auto}
+ nav button{width:auto;flex:none;margin:0}
+ #reader{display:none}
+ body.reading #reader{display:flex}
+ body.reading #list,body.reading nav{display:none}
+ body.reading main{grid-template-rows:1fr}
+ #back{display:block}
+ .logo span{display:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><b>M</b> <span>Gmail Inbox</span></div>
+  <input id="search" placeholder="دور في الرسايل المعروضة">
+  <button id="refresh" title="تحديث">⟳ تحديث</button>
+</header>
+<main>
+  <nav id="nav"></nav>
+  <section id="list"></section>
+  <section id="reader"><p class="msg">اختار رسالة</p></section>
+</main>
+<script>
+/*
+  Frontend for the Apps Script Web App.
+  Expected JSONP actions:
+    ?action=profile&callback=...
+    ?action=list&maxResults=30&callback=...
+    ?action=get&id=MESSAGE_ID&callback=...
+
+  Each response must be wrapped as: callbackName({...});
+  See the note below before publishing this page.
+*/
+const SCRIPT_URL = '[https://script.google.com/macros/s/AKfycbyFB0hVlz0NsY-Bffy2hMb5lWjnsRYlIa_1QSL79-1ZJC_B6vgHE3nV4WKHS1LaKwL1/exec](https://script.google.com/macros/s/AKfycbyFB0hVlz0NsY-Bffy2hMb5lWjnsRYlIa_1QSL79-1ZJC_B6vgHE3nV4WKHS1LaKwL1/exec)';
+
+const $ = (id) => document.getElementById(id);
+let accountEmail = '';
+let messages = [];
+let selected = null;
+let requestCounter = 0;
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined && text !== null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+const note = (box, text) => box.replaceChildren(el('p', text, 'msg'));
+
+function jsonp(params) {
+  return new Promise((resolve, reject) => {
+    const callbackName = '__gmailJsonp' + (++requestCounter);
+    const script = document.createElement('script');
+    const url = new URL(SCRIPT_URL);
+    Object.entries(params).forEach(([k,v]) => url.searchParams.set(k, v));
+    url.searchParams.set('callback', callbackName);
+
+    let finished = false;
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      delete window[callbackName];
+      script.remove();
+      clearTimeout(timer);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('انتهت مهلة الاتصال. اتأكد إن Apps Script منشور وبيستقبل الطلبات.'));
+    }, 20000);
+
+    window[callbackName] = (data) => {
+      cleanup();
+      if (!data || data.ok === false || data.error) {
+        reject(new Error(data?.error || data?.message || 'حصل خطأ أثناء الاتصال.'));
+      } else {
+        resolve(data);
+      }
+    };
+    script.onerror = () => {
+      cleanup();
+      reject(new Error('فشل الاتصال بـ Apps Script. راجع رابط النشر وإعدادات الوصول.'));
+    };
+    script.src = url.toString();
+    document.head.appendChild(script);
+  });
+}
+
+function avatar(name) {
+  const a = el('span', (name.trim()[0] || '?').toUpperCase(), 'av');
+  a.style.background = `hsl(${[...name].reduce((n,c)=>n+c.charCodeAt(0),0)%360} 50% 45%)`;
+  return a;
+}
+function short(d) {
+  if (!d) return '';
+  const x = new Date(typeof d === 'number' ? d : Date.parse(d));
+  if (Number.isNaN(x.getTime())) return '';
+  return x.toDateString() === new Date().toDateString()
+    ? x.toLocaleTimeString('ar-EG',{hour:'numeric',minute:'2-digit'})
+    : x.toLocaleDateString('ar-EG',{day:'numeric',month:'short'});
+}
+function drawNav() {
+  const b = el('button', '', 'on');
+  b.append(avatar(accountEmail || 'G'), el('span', accountEmail || 'حساب Gmail'));
+  $('nav').replaceChildren(b);
+}
+function drawList() {
+  const q = $('search').value.toLowerCase().trim();
+  const rows = messages.filter(m =>
+    `${m.name || m.from || ''} ${m.subject || ''} ${m.snippet || ''}`.toLowerCase().includes(q)
+  ).map(m => {
+    const name = m.name || m.from || 'مرسل غير معروف';
+    const b = el('button', '', 'row' + (m.unread ? ' unread' : '') + (m.uid === selected ? ' on' : ''));
+    const info = el('div', '', 'info');
+    const top = el('div', '', 'line');
+    const who = el('span', name); who.dir = 'auto';
+    top.append(who, el('time', short(m.date)));
+    const sub = el('div', m.subject || '(بدون عنوان)', 'sub'); sub.dir = 'auto';
+    info.append(top, sub);
+    b.append(avatar(name), info);
+    b.onclick = () => openMessage(m.uid);
+    return b;
+  });
+  if (rows.length) $('list').replaceChildren(...rows);
+  else note($('list'), 'مفيش رسايل');
+}
+async function load() {
+  selected = null;
+  messages = [];
+  document.body.classList.remove('reading');
+  drawNav();
+  note($('list'), 'بيحمل الرسائل...');
+  note($('reader'), 'اختار رسالة');
+  $('refresh').disabled = true;
+  try {
+    const data = await jsonp({action:'list', maxResults:'30'});
+    accountEmail = data.email || data.emailAddress || accountEmail || 'حساب Gmail';
+    messages = (data.messages || []).map(m => ({
+      uid: m.uid || m.id,
+      subject: m.subject || '(بدون عنوان)',
+      name: m.name || m.from || 'مرسل غير معروف',
+      date: m.date || m.internalDate || '',
+      unread: Boolean(m.unread),
+      snippet: m.snippet || ''
+    }));
+    drawNav();
+    drawList();
+  } catch (e) {
+    note($('list'), e.message);
+  } finally {
+    $('refresh').disabled = false;
+  }
+}
+async function openMessage(uid) {
+  selected = uid;
+  drawList();
+  document.body.classList.add('reading');
+  note($('reader'), 'بيحمل الرسالة...');
+  try {
+    const data = await jsonp({action:'get', id:uid});
+    const m = data.message || data;
+    if (uid !== selected) return;
+    const back = el('button', '→ رجوع');
+    back.id = 'back';
+    back.onclick = () => document.body.classList.remove('reading');
+
+    const head = el('div', '', 'head');
+    const title = el('h2', m.subject || '(بدون عنوان)'); title.dir = 'auto';
+    const sender = m.from || m.sender || '';
+    const date = m.date || m.internalDate || '';
+    const info = el('small', `${sender}${date ? ' — ' + new Date(typeof date === 'number' ? date : Date.parse(date)).toLocaleString('ar-EG') : ''}`);
+    info.dir = 'auto';
+    info.style.display = 'block';
+    head.append(title, info);
+
+    let body;
+    if (m.html) {
+      body = document.createElement('iframe');
+      body.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+      body.referrerPolicy = 'no-referrer';
+      body.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:"><meta name="referrer" content="no-referrer"><base target="_blank"><body dir="auto" style="font-family:sans-serif;overflow-wrap:anywhere">${m.html}`;
+    } else {
+      body = el('pre', m.text || '(مفيش نص في الرسالة)');
+      body.dir = 'auto';
+    }
+    $('reader').replaceChildren(back, head, body);
+  } catch (e) {
+    note($('reader'), e.message);
+  }
+}
+$('search').oninput = drawList;
+$('refresh').onclick = load;
+drawNav();
+load();
+</script>
+</body>
+</html>
